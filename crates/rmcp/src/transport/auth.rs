@@ -4278,24 +4278,26 @@ impl OAuthState {
         client_id: &str,
         credentials: OAuthTokenResponse,
     ) -> Result<(), AuthError> {
-        if let OAuthState::Unauthorized(manager) = self {
-            let replacement = AuthorizationManager::new_inner(
-                DEFAULT_EXCHANGE_URL,
-                Arc::clone(&manager.http_client),
-                manager.refresh_redirect_policy,
-            )
-            .await?;
-            let mut manager = std::mem::replace(manager, replacement);
+        let placeholder = self.placeholder_state().await?;
+        let old = std::mem::replace(self, placeholder);
+        let OAuthState::Unauthorized(mut manager) = old else {
+            *self = old;
+            return Err(AuthError::InternalError(
+                "Cannot set credentials in this state".to_string(),
+            ));
+        };
 
+        // Restore the original manager on failure so callers can retry.
+        let result = async {
             let granted_scopes: Vec<String> = credentials
                 .scopes()
                 .map(|scopes| scopes.iter().map(|s| s.to_string()).collect())
                 .unwrap_or_default();
 
-            *manager.current_scopes.write().await = granted_scopes.clone();
-
             let resolution = manager.resolve_metadata().await?;
             manager.metadata = Some(resolution.metadata);
+
+            *manager.current_scopes.write().await = granted_scopes.clone();
 
             let stored = StoredCredentials {
                 client_id: client_id.to_string(),
@@ -4306,14 +4308,19 @@ impl OAuthState {
             };
             manager.credential_store.save(stored).await?;
 
-            manager.configure_client_id(client_id)?;
+            manager.configure_client_id(client_id)
+        }
+        .await;
 
-            *self = OAuthState::Authorized(manager);
-            Ok(())
-        } else {
-            Err(AuthError::InternalError(
-                "Cannot set credentials in this state".to_string(),
-            ))
+        match result {
+            Ok(()) => {
+                *self = OAuthState::Authorized(manager);
+                Ok(())
+            }
+            Err(e) => {
+                *self = OAuthState::Unauthorized(manager);
+                Err(e)
+            }
         }
     }
 
@@ -4376,26 +4383,34 @@ impl OAuthState {
     /// complete authorization
     pub async fn complete_authorization(&mut self) -> Result<(), AuthError> {
         let placeholder = self.placeholder_state().await?;
-        if let OAuthState::Session(session) = std::mem::replace(self, placeholder) {
-            *self = OAuthState::Authorized(session.auth_manager);
-            Ok(())
-        } else {
-            Err(AuthError::InternalError("Not in session state".to_string()))
+        match std::mem::replace(self, placeholder) {
+            OAuthState::Session(session) => {
+                *self = OAuthState::Authorized(session.auth_manager);
+                Ok(())
+            }
+            old => {
+                *self = old;
+                Err(AuthError::InternalError("Not in session state".to_string()))
+            }
         }
     }
     /// convert to authorized http client
     pub async fn to_authorized_http_client(&mut self) -> Result<(), AuthError> {
         let placeholder = self.placeholder_state().await?;
-        if let OAuthState::Authorized(manager) = std::mem::replace(self, placeholder) {
-            *self = OAuthState::AuthorizedHttpClient(AuthorizedHttpClient::new(
-                Arc::new(manager),
-                None,
-            ));
-            Ok(())
-        } else {
-            Err(AuthError::InternalError(
-                "Not in authorized state".to_string(),
-            ))
+        match std::mem::replace(self, placeholder) {
+            OAuthState::Authorized(manager) => {
+                *self = OAuthState::AuthorizedHttpClient(AuthorizedHttpClient::new(
+                    Arc::new(manager),
+                    None,
+                ));
+                Ok(())
+            }
+            old => {
+                *self = old;
+                Err(AuthError::InternalError(
+                    "Not in authorized state".to_string(),
+                ))
+            }
         }
     }
 
@@ -4538,27 +4553,41 @@ impl OAuthState {
         config: ClientCredentialsConfig,
     ) -> Result<(), AuthError> {
         let placeholder = self.placeholder_state().await?;
-        let OAuthState::Unauthorized(mut manager) = std::mem::replace(self, placeholder) else {
+        let old = std::mem::replace(self, placeholder);
+        let OAuthState::Unauthorized(mut manager) = old else {
+            *self = old;
             return Err(AuthError::InternalError(
                 "Client credentials flow requires Unauthorized state".to_string(),
             ));
         };
 
-        // Discover metadata
-        let resolution = manager.resolve_metadata().await?;
-        manager.metadata = Some(resolution.metadata);
+        // Restore the original manager on failure so callers can retry.
+        let result = async {
+            // Discover metadata
+            let resolution = manager.resolve_metadata().await?;
+            manager.metadata = Some(resolution.metadata);
 
-        // Validate server supports the requested auth method
-        manager.validate_client_credentials_metadata(&config)?;
+            // Validate server supports the requested auth method
+            manager.validate_client_credentials_metadata(&config)?;
 
-        // Configure OAuth client
-        manager.configure_client_credentials(&config)?;
+            // Configure OAuth client
+            manager.configure_client_credentials(&config)?;
 
-        // Exchange credentials for token
-        manager.exchange_client_credentials(&config).await?;
+            // Exchange credentials for token
+            manager.exchange_client_credentials(&config).await
+        }
+        .await;
 
-        *self = OAuthState::Authorized(manager);
-        Ok(())
+        match result {
+            Ok(_) => {
+                *self = OAuthState::Authorized(manager);
+                Ok(())
+            }
+            Err(e) => {
+                *self = OAuthState::Unauthorized(manager);
+                Err(e)
+            }
+        }
     }
 }
 

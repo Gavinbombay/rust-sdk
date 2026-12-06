@@ -6,7 +6,7 @@ use axum::{
     http::{Request, Response, StatusCode},
     routing::{get, post},
 };
-use rmcp::transport::auth::{ClientCredentialsConfig, OAuthState};
+use rmcp::transport::auth::{ClientCredentialsConfig, OAuthState, OAuthTokenResponse};
 
 fn json_response(body: serde_json::Value) -> Response<Body> {
     Response::builder()
@@ -255,4 +255,116 @@ async fn test_client_credentials_invalid_client_id() {
 
     let result = oauth_state.authenticate_client_credentials(config).await;
     assert!(result.is_err(), "Should fail with unknown client_id");
+}
+
+fn secret_config(base_url: &str, client_secret: &str) -> ClientCredentialsConfig {
+    ClientCredentialsConfig::ClientSecret {
+        client_id: "test-m2m-client".to_string(),
+        client_secret: client_secret.to_string(),
+        scopes: vec![],
+        resource: Some(base_url.to_string()),
+    }
+}
+
+#[tokio::test]
+async fn test_client_credentials_retry_after_failure_reaches_server() {
+    let (base_url, _addr) = start_mock_server().await;
+
+    let mut oauth_state = OAuthState::new(&base_url, None).await.unwrap();
+
+    let first = oauth_state
+        .authenticate_client_credentials(secret_config(&base_url, "wrong-secret"))
+        .await;
+    assert!(first.is_err(), "first attempt should fail");
+
+    // The failed attempt must leave the original manager in place, so the
+    // retry talks to the real server rather than a placeholder.
+    oauth_state
+        .authenticate_client_credentials(secret_config(&base_url, "test-m2m-secret"))
+        .await
+        .expect("retry after a failed attempt should succeed");
+
+    let manager = oauth_state
+        .into_authorization_manager()
+        .expect("Should be in Authorized state");
+    assert_eq!(
+        manager.get_access_token().await.unwrap(),
+        "m2m-access-token-12345"
+    );
+}
+
+#[tokio::test]
+async fn test_client_credentials_in_wrong_state_keeps_authorized_state() {
+    let (base_url, _addr) = start_mock_server().await;
+
+    let mut oauth_state = OAuthState::new(&base_url, None).await.unwrap();
+    oauth_state
+        .authenticate_client_credentials(secret_config(&base_url, "test-m2m-secret"))
+        .await
+        .unwrap();
+
+    let again = oauth_state
+        .authenticate_client_credentials(secret_config(&base_url, "test-m2m-secret"))
+        .await;
+    assert!(again.is_err(), "second call should be rejected");
+
+    let manager = oauth_state
+        .into_authorization_manager()
+        .expect("Authorized state should be preserved");
+    assert_eq!(
+        manager.get_access_token().await.unwrap(),
+        "m2m-access-token-12345"
+    );
+}
+
+#[tokio::test]
+async fn test_set_credentials_retry_after_discovery_failure_reaches_server() {
+    // Reserve a port, then close it so the first discovery attempt fails.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    drop(listener);
+    let base_url = format!("http://{addr}");
+
+    let mut oauth_state = OAuthState::new(&base_url, None).await.unwrap();
+    let credentials = || -> OAuthTokenResponse {
+        serde_json::from_value(serde_json::json!({
+            "access_token": "cached-access-token",
+            "token_type": "Bearer",
+            "expires_in": 3600
+        }))
+        .unwrap()
+    };
+
+    let first = oauth_state
+        .set_credentials("test-m2m-client", credentials())
+        .await;
+    assert!(first.is_err(), "discovery should fail while server is down");
+
+    // Bring the server up on the same address and retry.
+    let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
+    let app = Router::new()
+        .route(
+            "/.well-known/oauth-protected-resource",
+            get(resource_metadata_handler),
+        )
+        .route(
+            "/.well-known/oauth-authorization-server",
+            get(auth_server_metadata_handler),
+        );
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    oauth_state
+        .set_credentials("test-m2m-client", credentials())
+        .await
+        .expect("retry after the server comes back should succeed");
+
+    let manager = oauth_state
+        .into_authorization_manager()
+        .expect("Should be in Authorized state");
+    assert_eq!(
+        manager.get_access_token().await.unwrap(),
+        "cached-access-token"
+    );
 }
