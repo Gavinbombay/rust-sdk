@@ -505,6 +505,10 @@ impl LocalSessionWorker {
                     .is_some_and(|channel| !channel.tx.tx.is_closed())
         })
     }
+    /// Whether a client is still connected to the standalone (GET) SSE stream.
+    fn has_open_standalone_stream(&self) -> bool {
+        !self.common.tx.is_closed() || self.shadow_txs.iter().any(|tx| !tx.is_closed())
+    }
     fn next_idle_deadline(&self) -> Option<Instant> {
         self.session_config
             .keep_alive
@@ -1160,7 +1164,7 @@ impl Worker for LocalSessionWorker {
                         None => std::future::pending().await,
                     }
                 } => {
-                    if !self.has_awaited_request() {
+                    if !self.has_awaited_request() && !self.has_open_standalone_stream() {
                         return Err(WorkerQuitReason::IdleTimeout(
                             self.session_config.keep_alive.unwrap_or(Duration::MAX),
                         ))
@@ -1748,6 +1752,28 @@ mod completed_channel_resume_tests {
         let receiver = start_ping_request(&handle, &mut transport, RequestId::Number(2)).await;
 
         drop(receiver);
+        advance(KEEP_ALIVE).await;
+
+        assert!(handle.event_tx.is_closed());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn keep_alive_should_not_close_session_while_standalone_stream_is_open() {
+        let (handle, _transport) = spawn_initialized_session(keep_alive_config()).await;
+        let _standalone = handle.establish_common_channel().await.unwrap();
+
+        advance(KEEP_ALIVE * 3).await;
+
+        assert!(!handle.event_tx.is_closed());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn keep_alive_should_close_session_after_standalone_stream_is_dropped() {
+        let (handle, _transport) = spawn_initialized_session(keep_alive_config()).await;
+        let standalone = handle.establish_common_channel().await.unwrap();
+
+        advance(KEEP_ALIVE * 3 / 2).await;
+        drop(standalone);
         advance(KEEP_ALIVE).await;
 
         assert!(handle.event_tx.is_closed());
