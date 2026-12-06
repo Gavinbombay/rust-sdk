@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- *(macros)* copy `cfg` and `cfg_attr` onto tool and prompt router registrations so a disabled method is not named after it is stripped ([#1528](https://github.com/modelcontextprotocol/rust-sdk/issues/1528))
+
 ## [3.12.1](https://github.com/modelcontextprotocol/rust-sdk/compare/rmcp-macros-v3.12.0...rmcp-macros-v3.12.1) - 2026-12-02
 
 ### Other

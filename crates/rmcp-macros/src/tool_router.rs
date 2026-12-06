@@ -9,6 +9,8 @@ use proc_macro2::TokenStream;
 use quote::{ToTokens, format_ident, quote};
 use syn::{Ident, ImplItem, ItemImpl, Visibility};
 
+use crate::common::cfg_gate_attrs;
+
 #[derive(FromMeta)]
 #[darling(default)]
 pub struct ToolRouterAttribute {
@@ -42,27 +44,26 @@ pub fn tool_router(attr: TokenStream, input: TokenStream) -> syn::Result<TokenSt
     } = ToolRouterAttribute::from_list(&attr_args)?;
     let mut item_impl = syn::parse2::<ItemImpl>(input)?;
     // find all function marked with `#[rmcp::tool]`
-    let tool_attr_fns: Vec<_> = item_impl
+    let tool_fns: Vec<_> = item_impl
         .items
         .iter()
         .filter_map(|item| {
-            if let syn::ImplItem::Fn(fn_item) = item {
-                fn_item
-                    .attrs
-                    .iter()
-                    .any(|attr| {
-                        attr.path()
-                            .segments
-                            .last()
-                            .is_some_and(|seg| seg.ident == "tool")
-                    })
-                    .then_some(&fn_item.sig.ident)
-            } else {
-                None
+            let syn::ImplItem::Fn(fn_item) = item else {
+                return None;
+            };
+            let is_tool = fn_item.attrs.iter().any(|attr| {
+                attr.path()
+                    .segments
+                    .last()
+                    .is_some_and(|seg| seg.ident == "tool")
+            });
+            if !is_tool {
+                return None;
             }
+            Some((fn_item, cfg_gate_attrs(&fn_item.attrs)))
         })
         .collect();
-    if tool_attr_fns.is_empty() && !allow_empty {
+    if tool_fns.is_empty() && !allow_empty {
         return Err(syn::Error::new_spanned(
             &item_impl.self_ty,
             format!(
@@ -75,19 +76,50 @@ pub fn tool_router(attr: TokenStream, input: TokenStream) -> syn::Result<TokenSt
             ),
         ));
     }
-    let mut routers = Vec::with_capacity(tool_attr_fns.len());
-    for handler in tool_attr_fns {
-        let tool_attr_fn_ident = format_ident!("{handler}_tool_attr");
-        routers.push(quote! {
-            .with_route((Self::#tool_attr_fn_ident(), Self::#handler))
-        })
-    }
-    let router_fn = syn::parse2::<ImplItem>(quote! {
-        #vis fn #router() -> rmcp::handler::server::router::tool::ToolRouter<Self> {
-            rmcp::handler::server::router::tool::ToolRouter::<Self>::new()
-                #(#routers)*
+    // A cfg-gated method is removed, along with the `{name}_tool_attr` helper that
+    // `#[tool]` would have emitted, only after this macro returns. The registration
+    // has to carry the same `#[cfg]` / `#[cfg_attr]`. Those attributes cannot sit on
+    // a `.with_route(...)` chain, and `#[cfg]` cannot remove an assignment expression,
+    // so a gated method is registered by rebinding `let router`. Ungated routers keep
+    // the chain, which is what existing expansions emit.
+    let router_fn = if tool_fns.iter().any(|(_, cfgs)| !cfgs.is_empty()) {
+        let mut registrations = Vec::with_capacity(tool_fns.len());
+        for (fn_item, cfgs) in &tool_fns {
+            let handler = &fn_item.sig.ident;
+            let tool_attr_fn_ident = format_ident!("{handler}_tool_attr");
+            let cfgs = cfgs.iter();
+            registrations.push(quote! {
+                #(#cfgs)*
+                let router = router.with_route((Self::#tool_attr_fn_ident(), Self::#handler));
+            });
         }
-    })?;
+        // Rebinding `router` and then returning it trips `let_and_return` whenever
+        // the last surviving registration is a `let`. The shape is required so
+        // `#[cfg]` can drop a registration.
+        syn::parse2::<ImplItem>(quote! {
+            #[allow(clippy::let_and_return)]
+            #vis fn #router() -> rmcp::handler::server::router::tool::ToolRouter<Self> {
+                let router = rmcp::handler::server::router::tool::ToolRouter::<Self>::new();
+                #(#registrations)*
+                router
+            }
+        })?
+    } else {
+        let mut routers = Vec::with_capacity(tool_fns.len());
+        for (fn_item, _) in &tool_fns {
+            let handler = &fn_item.sig.ident;
+            let tool_attr_fn_ident = format_ident!("{handler}_tool_attr");
+            routers.push(quote! {
+                .with_route((Self::#tool_attr_fn_ident(), Self::#handler))
+            });
+        }
+        syn::parse2::<ImplItem>(quote! {
+            #vis fn #router() -> rmcp::handler::server::router::tool::ToolRouter<Self> {
+                rmcp::handler::server::router::tool::ToolRouter::<Self>::new()
+                    #(#routers)*
+            }
+        })?
+    };
     item_impl.items.push(router_fn);
 
     if !server_handler {
@@ -199,6 +231,56 @@ mod test {
         };
         let generated = tool_router(TokenStream::new(), input)?.to_string();
         assert!(generated.contains("with_route"), "{generated}");
+        assert!(
+            !generated.contains("let mut"),
+            "ungated routers stay a method chain: {generated}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn tool_router_forwards_cfg_onto_the_registration() -> syn::Result<()> {
+        let input = quote! {
+            impl Probe {
+                #[tool(description = "always")]
+                async fn available(&self) -> String { String::new() }
+
+                #[cfg(any())]
+                #[tool(description = "hidden")]
+                async fn optional(&self) -> String { String::new() }
+
+                #[tool(description = "stacked")]
+                #[cfg(all())]
+                #[cfg_attr(all(), cfg(any()))]
+                async fn stacked(&self) -> String { String::new() }
+            }
+        };
+        let generated = tool_router(TokenStream::new(), input)?.to_string();
+        let flat: String = generated.chars().filter(|ch| !ch.is_whitespace()).collect();
+        assert!(
+            flat.contains(
+                "#[cfg(any())]letrouter=router.with_route((Self::optional_tool_attr(),Self::optional))"
+            ),
+            "{generated}"
+        );
+        assert!(
+            flat.contains("#[cfg(all())]#[cfg_attr(all(),cfg(any()))]letrouter=router.with_route((Self::stacked_tool_attr(),Self::stacked))"),
+            "{generated}"
+        );
+        assert!(
+            flat.contains(
+                "letrouter=router.with_route((Self::available_tool_attr(),Self::available))"
+            ),
+            "{generated}"
+        );
+        let body = &flat[flat.find("fntool_router(").expect("router fn")..];
+        let available = body
+            .find("available_tool_attr")
+            .expect("available registration");
+        assert!(
+            !body[..available].contains("cfg("),
+            "the ungated registration must not sit under a cfg: {generated}"
+        );
         Ok(())
     }
 

@@ -82,6 +82,19 @@ pub fn has_method(name: &str, item_impl: &ItemImpl) -> bool {
     })
 }
 
+/// `#[cfg]` and `#[cfg_attr]` attributes that decide whether an item is compiled.
+///
+/// An attribute macro on the surrounding impl runs before cfg stripping, so a
+/// method that rustc will drop is still present here. Generated code that names
+/// that method has to repeat these attributes.
+pub fn cfg_gate_attrs(attrs: &[Attribute]) -> Vec<Attribute> {
+    attrs
+        .iter()
+        .filter(|attr| attr.path().is_ident("cfg") || attr.path().is_ident("cfg_attr"))
+        .cloned()
+        .collect()
+}
+
 /// Check whether an `impl` block carries a sibling handler attribute (e.g.
 /// `#[prompt_handler]` visible from within `#[tool_handler]`).
 ///
