@@ -83,6 +83,11 @@ impl TaskContext {
                     None,
                 ))
             })?;
+            // `tasks/cancel` only drops senders that are pending when it
+            // runs; a request registered afterwards would never resolve.
+            if entry.cancel_requested {
+                return Err(TaskExit::Cancelled);
+            }
             if !entry.used_input_keys.insert(key.clone()) {
                 return Err(TaskExit::Error(McpError::internal_error(
                     format!("inputRequests key {key:?} was already used for this task"),
@@ -750,6 +755,34 @@ mod tests {
             manager.get_task(&task.task_id).unwrap().status(),
             TaskStatus::Cancelled
         );
+    }
+
+    #[tokio::test]
+    async fn request_input_after_cancel_returns_cancelled() {
+        let manager = TaskManager::new();
+        let (exit_tx, exit_rx) = oneshot::channel::<bool>();
+        let task = manager.spawn(TaskOptions::default(), |ctx| {
+            Box::pin(async move {
+                ctx.cancelled().await;
+                let request: InputRequest = serde_json::from_value(serde_json::json!({
+                    "method": "elicitation/create",
+                    "params": {
+                        "message": "after cancel",
+                        "requestedSchema": {"type": "object", "properties": {}}
+                    }
+                }))
+                .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+                let r = ctx.request_input("after-cancel", request).await;
+                let _ = exit_tx.send(matches!(r, Err(TaskExit::Cancelled)));
+                Err(TaskExit::Cancelled)
+            })
+        });
+        manager.cancel_task(&task.task_id).unwrap();
+        let cancelled = tokio::time::timeout(std::time::Duration::from_secs(2), exit_rx)
+            .await
+            .expect("request_input after cancel must not park forever")
+            .unwrap();
+        assert!(cancelled);
     }
 
     #[tokio::test]
