@@ -46,6 +46,27 @@ pub fn current_timestamp() -> String {
     crate::time::now_rfc3339()
 }
 
+/// Removes a still-outstanding input request when the waiting
+/// [`TaskContext::request_input`] future is dropped. The key stays in
+/// `used_input_keys`, so it cannot be reused.
+struct PendingInputGuard<'a> {
+    ctx: &'a TaskContext,
+    key: &'a str,
+}
+
+impl Drop for PendingInputGuard<'_> {
+    fn drop(&mut self) {
+        let Ok(mut inner) = self.ctx.inner.lock() else {
+            return;
+        };
+        if let Some(entry) = inner.tasks.get_mut(&self.ctx.task_id)
+            && entry.pending_inputs.remove(self.key).is_some()
+        {
+            entry.touch();
+        }
+    }
+}
+
 /// Handle passed to a running task operation, allowing it to surface
 /// server-to-client requests (elicitation, sampling, roots) mid-task and
 /// await the client's `tasks/update` response.
@@ -92,6 +113,13 @@ impl TaskContext {
             entry.pending_inputs.insert(key.clone(), (request, tx));
             entry.touch();
         }
+        // If this future is dropped before a response arrives (for example
+        // by a timeout or `select!`), withdraw the request so the task does
+        // not keep reporting `input_required` for it.
+        let _guard = PendingInputGuard {
+            ctx: self,
+            key: &key,
+        };
         // The sender is dropped when `tasks/cancel` clears pending inputs.
         rx.await.map_err(|_| TaskExit::Cancelled)
     }
@@ -993,5 +1021,34 @@ mod tests {
             }
         }
         panic!("task operation did not run");
+    }
+
+    #[tokio::test]
+    async fn dropped_request_input_is_withdrawn() {
+        let manager = TaskManager::new();
+        let task = manager.spawn(TaskOptions::default(), |ctx| {
+            Box::pin(async move {
+                let request: InputRequest = serde_json::from_value(serde_json::json!({
+                    "method": "elicitation/create",
+                    "params": {
+                        "message": "q",
+                        "requestedSchema": {"type": "object", "properties": {}}
+                    }
+                }))
+                .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+                let asked = ctx.request_input("ask-0", request);
+                let _ = tokio::time::timeout(std::time::Duration::from_millis(50), asked).await;
+                tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                Ok(ok_result("done"))
+            })
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let detailed = manager.get_task(&task.task_id).unwrap();
+        assert_eq!(
+            detailed.status(),
+            TaskStatus::Working,
+            "timed-out request_input must not stay outstanding: {:?}",
+            detailed.payload
+        );
     }
 }
