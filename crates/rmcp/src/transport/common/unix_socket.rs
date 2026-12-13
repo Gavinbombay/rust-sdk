@@ -137,8 +137,21 @@ async fn connect_unix(socket_path: &str) -> Result<UnixStream, std::io::Error> {
 /// One connection per request — the sidecar proxy handles connection pooling.
 async fn send_http_request(
     socket_path: &str,
-    request: Request<Full<Bytes>>,
+    mut request: Request<Full<Bytes>>,
 ) -> Result<http::Response<Incoming>, UnixSocketError> {
+    // hyper's http1 client writes the request-target exactly as given, so an
+    // absolute URI would go out as `POST http://host/mcp`. Origin servers expect
+    // origin-form (RFC 9112 section 3.2.1); the authority is already carried by
+    // the explicit Host header.
+    if request.uri().scheme().is_some() {
+        let origin_form = request
+            .uri()
+            .path_and_query()
+            .cloned()
+            .unwrap_or_else(|| http::uri::PathAndQuery::from_static("/"));
+        *request.uri_mut() = origin_form.into();
+    }
+
     let stream = connect_unix(socket_path).await?;
     let io = TokioIo::new(stream);
     let (mut sender, conn) = hyper::client::conn::http1::handshake(io).await?;

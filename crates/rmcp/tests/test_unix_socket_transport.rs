@@ -603,3 +603,91 @@ async fn test_unix_socket_get_404_maps_to_session_expired_only_with_session() ->
     }
     Ok(())
 }
+
+/// The client must send an origin-form request-target (`POST /mcp HTTP/1.1`),
+/// not the absolute URI it was configured with (RFC 9112 section 3.2.1).
+/// Servers that route on the raw target otherwise answer 404.
+#[tokio::test]
+async fn test_unix_socket_sends_origin_form_request_target() -> anyhow::Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let dir = std::env::temp_dir().join(format!("rmcp-test-unix-target-{}", std::process::id()));
+    std::fs::create_dir_all(&dir)?;
+    let socket_path = dir.join("mcp.sock");
+    let _ = std::fs::remove_file(&socket_path);
+
+    // Raw listener so the request line is observed exactly as written on the wire.
+    let listener = tokio::net::UnixListener::bind(&socket_path)?;
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let server_handle = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let mut head = Vec::new();
+            let mut buf = [0u8; 1024];
+            while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                match stream.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => head.extend_from_slice(&buf[..n]),
+                }
+            }
+            let head = String::from_utf8_lossy(&head);
+            let request_line = head.lines().next().unwrap_or_default().to_owned();
+            let _ = tx.send(request_line);
+            let _ = stream
+                .write_all(
+                    b"HTTP/1.1 202 Accepted\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                )
+                .await;
+        }
+    });
+
+    let socket_str = socket_path.to_str().unwrap();
+    let uri: Arc<str> = Arc::from("http://localhost/mcp?tenant=a");
+    let client = UnixSocketHttpClient::new(socket_str, &uri);
+    let _ = client
+        .post_message(
+            uri.clone(),
+            ClientJsonRpcMessage::notification(ClientNotification::InitializedNotification(
+                InitializedNotification::default(),
+            )),
+            None,
+            None,
+            HashMap::new(),
+        )
+        .await;
+    let _ = client
+        .get_stream(
+            uri.clone(),
+            Some(Arc::from("unix-test-session")),
+            None,
+            None,
+            HashMap::new(),
+        )
+        .await;
+    let _ = client
+        .delete_session(
+            uri.clone(),
+            Arc::from("unix-test-session"),
+            None,
+            HashMap::new(),
+        )
+        .await;
+
+    let mut request_lines = Vec::new();
+    for _ in 0..3 {
+        request_lines.push(rx.recv().await.unwrap_or_default());
+    }
+
+    server_handle.abort();
+    let _ = std::fs::remove_file(&socket_path);
+    let _ = std::fs::remove_dir(&dir);
+
+    assert_eq!(
+        request_lines,
+        [
+            "POST /mcp?tenant=a HTTP/1.1",
+            "GET /mcp?tenant=a HTTP/1.1",
+            "DELETE /mcp?tenant=a HTTP/1.1",
+        ]
+    );
+    Ok(())
+}
